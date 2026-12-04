@@ -1,4 +1,4 @@
-"""Stable intent and clarification mappings shared by validation and workflows."""
+"""Shared intent, clarification and service selection definitions."""
 
 GMAIL_INTENTS = ("send_email", "search_emails", "read_email", "reply_email", "summarize_emails", "create_draft")
 CALENDAR_INTENTS = ("create_event", "get_events", "reschedule_event", "cancel_event", "check_availability")
@@ -41,3 +41,19 @@ SERVICE_QUESTIONS = {
                 "or check your availability.",
 }
 DEFAULT_QUESTION = "I can help with Gmail and Google Calendar. What would you like to do?"
+
+SERVICE_KEYWORD_SIGNALS: dict[str, list[tuple[str, float]]] = {
+    "gmail": [
+        (r"\b(e-?mails?|gmail|inbox|mails?)\b", 3.0),
+        (r"\b(repl(y|ies)|respond|draft|forward|unread|attachments?|subject|sender)\b", 2.0),
+        (r"\b(send|write|tell|message|notify)\b", 1.0),
+        (r"\bsummar(ise|ize|y)\b", 0.5),
+    ],
+    "calendar": [
+        (r"\b(calendar|meetings?|events?|appointments?|schedul\w*|reschedul\w*)\b", 3.0),
+        (r"\b(availab\w*|free|busy|invite|book|postpone|call|standup|sync)\b", 2.0),
+        (r"\b(move|cancel|agenda|slot)\b", 1.0),
+    ],
+}
+MIN_SCORE = 1.0
+MARGIN = 1.0

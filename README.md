@@ -31,30 +31,39 @@ The backend identifies the service and intent, fills in details from the convers
 
 ![Agentic Workflow Assistant UML Component Diagram](docs/architecture.svg)
 
-- **Request and routing.** React sends a chat request to FastAPI and receives streamed progress. LangGraph combines the message with conversation context to identify the intent, ask for missing details, or route to the appropriate agent.
-- **Models and tools.** Agents use the configured OpenRouter or Gemini model for language tasks. When an agent needs Google data, the graph calls the MCP gateway. The Gmail and Calendar MCP servers run locally as subprocesses or in-process. They load or refresh credentials granted through Google OAuth before calling the hosted Google APIs.
+- **Request and routing.** React/Vite sends a chat request to FastAPI. The chat service prepares the turn and invokes LangGraph, which runs the understanding agents before dispatching to a Gmail or Calendar operation agent.
+- **Models and tools.** Agents use OpenRouter or Gemini for language tasks. When an operation agent requests Google data, the graph calls the MCP gateway. The Gmail and Calendar MCP servers delegate to integration services and REST clients, which use the authenticated user's Google credentials to call the Google APIs.
 - **Approval and persistence.** The graph saves proposed writes without running them. A separate approval request lets the execution service call the gateway; rejection does not call Google. SQLAlchemy persists accounts and encrypted Google credentials, conversation context, approval outcomes, and run history in PostgreSQL.
 
 [PlantUML source](docs/architecture.puml)
 
 ## How the Application Works
 
-A chat turn begins in the API: it checks conversation ownership, saves the user's message, and invokes the graph. The streaming endpoint sends node and tool progress to the UI while the turn runs. The eight nodes in [`graph.py`](backend/app/workflows/graph.py) are:
+A chat turn begins in the API with a conversation ownership check. [`chat_service.py`](backend/app/workflows/chat_service.py) saves the user message, starts the execution history record, and invokes the graph. In [`state.py`](backend/app/workflows/state.py), `WorkflowState` carries the turn's evolving data (intent, normalized request, tool results, outcome, and trace); `WorkflowDeps` supplies runtime dependencies (DB session, user, timezone, agents, LLM router, gateway, and progress callback).
 
-| Node | Responsibility |
+| [Graph node](backend/app/workflows/graph.py) | Responsibility and routing |
 | --- | --- |
-| `load_context` | Loads recent messages, structured memory, and any unfinished request for this conversation, excluding the new message already supplied to the graph. |
-| `understand_request` | Combines service selection and intent recognition. The service selector provides a Gmail or Calendar hint when available, and intent recognition uses the message and conversation context to identify an operation and extract details. |
-| `prepare_request` | Resolves references and relative dates in the user's timezone, merges new details into a pending follow-up when applicable, and checks the operation's required parameters. If the request is not ready, it produces a clarification instead of dispatching the operation. |
-| `run_operation` | Dispatches by intent to the appropriate Gmail or Calendar agent. The agent can request read tools, ask a follow-up question, return a result, or propose a write. |
-| `mcp_tools` | Calls the requested tools through the gateway and adds their results to the turn state. On success it returns control to the operation agent, which can use those results or request more information. The graph bounds that loop. |
-| `request_approval` | Persists the proposed write as an action awaiting approval; it does not run the write tool. |
-| `generate_response` | Formats the outcome as a result, clarification question, approval preview, or failure. It does not call a write tool. |
-| `persist_turn` | Saves the assistant's reply and turn metadata, updates remembered context, and records what is still needed to continue a known request. |
+| `load_context` | Loads recent prior messages, structured memory, and pending clarification. Starts every turn; continues to `understand_request` or goes to `generate_response` on error. |
+| `understand_request` | Chooses a service hint and recognizes an intent and its entities. Continues to `prepare_request` or goes to `generate_response` on error. |
+| `prepare_request` | Resolves context, reconciles the service, and validates required fields. A ready Gmail or Calendar request goes to `run_operation`; an error, clarification, or abandoned request goes to `generate_response`. |
+| `run_operation` | Calls the operation agent for the intent. Requested tools go to `mcp_tools`; a proposal goes to `request_approval`; other outcomes and errors go to `generate_response`. |
+| `mcp_tools` | Calls tools through the gateway and stores results by key. Loops to `run_operation` on success or goes to `generate_response` on error. |
+| `request_approval` | Saves the proposed write without calling its tool, then goes to `generate_response`. |
+| `generate_response` | Formats the result, clarification, approval preview, or failure without a separate model call. Continues to `persist_turn`. |
+| `persist_turn` | Saves the reply and metadata, updates memory/pending clarification, and ends the graph. The chat service then finalizes the run record. |
 
-Graph **nodes** control routing and state, operation-specific **agents** decide what information or action an intent needs, and MCP **tools** perform individual Google API operations. An early clarification can skip tool calls entirely; a lookup can also reveal several matching events and prompt the user to choose. For example, “Move my meeting with Rahul” can trigger a question about the new time. A reply with that time starts a new turn that uses the saved request. The assistant may then present a concrete reschedule for approval, but supplying the time is not approval.
+### Agents and shared constants
 
-[`constants.py`](backend/app/constants.py) defines the supported intents by service, their write-action subsets, aliases such as `email` for `gmail`, and each intent's required details and clarification prompts. It holds shared definitions, not decision logic: [`schemas/intent.py`](backend/app/schemas/intent.py) validates intent data against those rules, while agents and the graph resolve context and route the request.
+- **Understanding agents:** `service_selector.py` scores weighted Gmail/Calendar regex signals, falls back to a pending service when there is no clear winner, and reconciles that hint with the recognized intent. `intent_agent.py` handles certain explicit email reads directly and otherwise uses the model to extract a typed intent. `context_agent.py` resolves references, relative dates in the user's timezone, and follow-ups using saved context. Providing a missing time for “Move my meeting with Rahul” starts a new turn; it isn't approval.
+- **Operation agents:** `gmail_agents.py` searches, reads, and summarizes mail; it proposes sending, replying, and drafting. `calendar_agents.py` lists events and availability and proposes creating, moving, or canceling events. A lookup can ask the user to choose between candidates.
+- **Agent-tool loop:** `AgentContext` gives `step()` the validated entities, message, memory, timezone, and prior tool results. `AgentOutcome` carries tool requests, a proposal, a clarification, a result, or an error. The graph, not the model, dispatches tools and feeds results back to the agent. It caps tool-call rounds at eight and fails if the loop reaches that limit.
+- **Shared configuration:** [`constants.py`](backend/app/constants.py) defines intent sets and write subsets, intent-to-service mapping, aliases, requirements, clarification questions, and the weighted keyword patterns and thresholds (`MIN_SCORE`, `MARGIN`). Regex compilation, scoring, and service decisions stay in `service_selector.py`; [`schemas/intent.py`](backend/app/schemas/intent.py) applies the shared requirements.
+
+### LLM routing and structured output
+
+- [`LLMRouter`](backend/app/services/llm/router.py) selects OpenRouter or Gemini and a model by role: `intent`, `summarization`, `email_understanding`, or `task_automation`. Roles inherit the default model unless overridden; summarization and email understanding share the summary override. Agents define prompts and render them with `services/llm/prompts.py`.
+- `complete_structured()` extracts JSON and validates it with Pydantic. It sends validation feedback for up to three total attempts. Provider transport retries for transient failures are separate and subject to the per-turn LLM budget. There is no automatic provider failover: unusable intent output asks for clarification, unusable composition can fall back to the user's wording, and email search can list matches when analysis is unavailable.
+- The router records provider, model, role, duration, success/error, and token counts when returned by the provider. Turn metrics are stored in execution history.
 
 ## MCP Integration and Approval Flow
 
@@ -65,23 +74,38 @@ The request-scoped MCP gateway connects to a server only when it is needed. It u
 
 The default `stdio` transport starts a subprocess for each server used, bound to the authenticated user's application ID. The optional `inprocess` transport uses the same servers and MCP protocol over an in-memory connection. In either mode, the server checks that the user has connected the requested service and uses that user's stored Google credentials. Tokens do not travel in MCP messages.
 
+The integration services handle Gmail MIME and threading, Calendar timezones and event matching, and write verification. Their REST clients use `GoogleHTTP` to attach bearer tokens and map Google failures to typed errors. Idempotent calls can retry on rate limits, transient server errors, and network failures; non-idempotent sends are not retried after ambiguous failures such as timeouts.
+
 1. **Propose.** Agents can look up email or event details without approval. Sending or replying to mail, creating a draft, or creating, moving, or canceling an event requires a persisted proposal with the intended action and its parameters.
 2. **Decide.** The React UI shows a preview and Approve/Reject controls. The API checks that the action belongs to the authenticated user and is still awaiting approval. Rejection records the decision without calling Google.
 3. **Execute and record.** Approval is a separate API request, not a resumed chat turn. After checking the Google connection, the endpoint opens the user's MCP gateway. `workflow_service.execute` marks the action as running and calls the gateway directly with the saved parameters (for example, a reschedule uses Calendar's `update_event`). The API saves the result or error, adds an outcome message to the conversation, and updates the originating run when one is linked.
+4. **Avoid duplicate effects and verify.** Proposals are keyed per user for reuse; event creation derives a stable Google event ID from the workflow ID. Gmail checks the sent label, reply thread, or draft existence and reports when it cannot verify the result. Calendar re-reads creates and moves and checks that cancellations are gone or marked canceled.
 
 ### Authentication and Authorization
 
 - **Google OAuth** verifies the user's Google identity and grants the Gmail and Calendar scopes used by the integrations. The callback checks signed OAuth state against a browser nonce, exchanges the authorization code, and verifies the Google ID token.
-- **Application JWT** authenticates requests to FastAPI, not to Google. The browser sends the signed app token as a Bearer credential. The API verifies it, checks that the account is active, and scopes conversations, approvals, and execution history to that user. Google operations additionally require a connected account with the service's scopes.
-- **Encrypted Google credentials** are stored separately from the app JWT. The backend encrypts Google access and refresh tokens with Fernet before saving them. Only server-side code decrypts them and refreshes an expired access token when a refresh token is available.
+- **Application JWT** authenticates requests to FastAPI, not to Google. The browser stores it in local storage and sends it as a Bearer credential. The API verifies it, checks that the account is active, and enforces ownership of conversations, approvals, and execution history. Google operations additionally require a connected account with the service's scopes.
+- **Encrypted Google credentials** are stored separately from the app JWT. The backend encrypts Google access and refresh tokens with Fernet; only server code decrypts them and refreshes the Google access token shortly before expiry when a refresh token is available.
+- **Current limits:** App logout removes the browser JWT but does not revoke it server-side. The browser token is accessible to page JavaScript; a server-revocable session or HttpOnly cookie-based session would be a separate change. Write approval and post-write checks are implemented as described above; local environment file handling still has the risks below.
 
 ## Database and Persistence
 
 PostgreSQL stores the application state across requests and restarts. SQLAlchemy maps the records, and Alembic tracks schema changes.
 
-- **Users and conversations:** A user owns their Google credential record and conversations. Each conversation holds its own user and assistant messages.
-- **Conversation context:** Structured memory remembers relevant contacts and email or event references. A pending clarification tracks what is known and what still needs an answer; it is separate from a proposal awaiting approval.
-- **Approvals and execution history:** Workflow execution records track proposed writes and their outcomes. Separate agent run records capture each chat turn's status, graph steps, model and MCP call metadata, and any linked approval decision. The UI can use a saved run to recover the result after a stream disconnects without resending the request.
+| SQLAlchemy model | Relationship and responsibility |
+| --- | --- |
+| `User` (`users`) | Google identity, profile, timezone, and account status; owns credentials and conversations. |
+| `OAuthCredential` (`oauth_credentials`) | Belongs to a user; holds encrypted tokens, expiry, granted scopes, and connection status per provider. |
+| `Conversation` (`conversations`) | Belongs to a user; groups messages, context, proposals, and agent runs. |
+| `Message` (`messages`) | Belongs to a conversation; stores user or assistant text and structured message metadata. |
+| `SessionContext` (`session_contexts`) | One per conversation; stores remembered contacts and email/event references and an optional pending clarification. It represents missing information, not approval to act. |
+| `WorkflowExecution` (`workflow_executions`) | Belongs to a user and conversation; stores a proposed write, idempotency key, decision state, and action result/error. |
+| `AgentRun` (`agent_runs`) | Belongs to a user and conversation; links messages and an optional workflow. Records turn status, graph steps, tool/model metrics, and any linked approval outcome. |
+
+## Streaming and Execution Recovery
+
+- `POST /api/conversations/{id}/messages/stream` runs the same chat service as the non-streaming messages endpoint in a worker thread with its own DB session. NDJSON lines carry `started`, node `progress`, MCP `tool`, and a terminal `result` or `error`. A `heartbeat` is sent after five seconds without an event; this is workflow progress, not token streaming.
+- The browser supplies `X-Request-ID` and can also get an execution ID from `started`. If the stream is interrupted, the backend gives the worker a bounded grace period to finish. The UI looks up the saved run under `/api/executions` by execution ID or request ID and reloads the conversation; it does not automatically resubmit the message. Activity shows the same persisted runs and their details.
 
 ## Project Structure
 
@@ -90,7 +114,7 @@ PostgreSQL stores the application state across requests and restarts. SQLAlchemy
 ├── backend/
 │   ├── app/
 │   │   ├── main.py           # FastAPI application and middleware
-│   │   ├── constants.py      # Shared intent and clarification definitions
+│   │   ├── constants.py      # Intent, service, validation, and selector configuration
 │   │   ├── api/              # Route handlers and authentication dependencies
 │   │   ├── workflows/        # Graph, turn state, and chat orchestration
 │   │   ├── agents/           # Request understanding, context, and operation logic
@@ -101,14 +125,17 @@ PostgreSQL stores the application state across requests and restarts. SQLAlchemy
 │   │   ├── schemas/          # Pydantic models and request validation
 │   │   ├── core/             # Settings, security, logging, and shared validators
 │   │   └── tests/            # Backend pytest suite
-│   ├── alembic/              # Database migrations
+│   ├── alembic/versions/     # Initial schema and agent-run migrations
 │   ├── .env.example          # Backend settings template
+│   ├── Dockerfile            # Backend image (migrate, then start Uvicorn)
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/                  # React UI, HTTP client, styles, and Vitest suite
+│   ├── Dockerfile            # Frontend dev server image
 │   └── package.json
 ├── docs/                     # UML component diagram source and rendered SVG
-└── docker-compose.yml        # PostgreSQL, backend, and frontend services
+├── docker-compose.yml        # PostgreSQL, backend, and frontend services
+└── vercel.json               # Vite/FastAPI deployment routing
 ```
 
 ## Important Design Decisions
@@ -117,7 +144,7 @@ PostgreSQL stores the application state across requests and restarts. SQLAlchemy
 - **Keep Google operations behind MCP.** The graph and approval endpoint share a discoverable, typed tool interface instead of each managing Google API calls. Server-side scopes keep credential access in the integration layer.
 - **Persist conversational state in PostgreSQL.** A follow-up or approval arrives as a new HTTP request. Saving messages, context, and proposals makes that request independent of the process that handled the previous turn.
 - **Separate planning from writes.** Models and agents can propose an action based on their interpretation, but the user decides whether the recorded action is allowed to change external data.
-- **Centralize stable mappings.** Keeping intent-to-service mappings, required parameters, and clarification text in one module gives routing and validation a shared vocabulary without mixing those definitions with Pydantic schemas or decision logic.
+- **Centralize stable configuration.** Intent mappings, validation requirements, clarification text, and selector weights have one source; schemas and agents still own the logic that uses them.
 
 ## Installation and Setup
 
@@ -190,6 +217,10 @@ docker compose up --build
 
 Compose starts PostgreSQL and passes the container database URL to the backend. The backend container applies Alembic migrations before starting Uvicorn. The frontend runs at `http://localhost:5173`, the API at `http://localhost:8000/api`. Do not run the host-started services at the same time on those ports or publish the locally built backend image: its build context includes the local `backend/.env`.
 
+### Vercel deployment
+
+[`vercel.json`](vercel.json) serves the Vite single-page app and routes `/api/*`, `/docs`, and `/openapi.json` to FastAPI with a 300-second function limit. Configure backend secrets in the deployment environment, register the HTTPS OAuth callback, and apply migrations to the target PostgreSQL database separately; the deployed function excludes Alembic and does not run migrations at startup.
+
 ## Environment Variables
 
 Backend settings are loaded from the environment and `backend/.env`. Use `backend/.env.example` as the template.
@@ -218,6 +249,11 @@ Backend settings are loaded from the environment and `backend/.env`. Use `backen
 | `MCP_TRANSPORT`, `MCP_TIMEOUT_SECONDS` | Select `stdio` (default) or `inprocess`; set the tool call timeout. |
 
 The **frontend** optionally reads `VITE_API_URL`. Vite development defaults to `http://localhost:8000/api`; production defaults to same-origin `/api`.
+
+### Secret-handling warnings
+
+- **Docker:** Neither build context has a `.dockerignore`, and both Dockerfiles use `COPY . .`. The backend image can contain `backend/.env` after the documented Compose setup; frontend-local env files can also enter the frontend image. Compose's `env_file` supplies runtime configuration but does not exclude files from the build. Do not distribute these local images. Excluding secret files from build contexts and supplying secrets at runtime is outstanding.
+- **Git:** `.gitignore` ignores local `.env*` files except the tracked `frontend/.env.production` (public API path); `backend/.env.example` is a tracked template with blank secret fields. Only those two env files were found in the checked Git history. Ignore rules do not protect already tracked files or force-adds. Never put secrets in tracked templates, or in `VITE_*` variables, which are exposed to the browser.
 
 ## Running and Testing
 

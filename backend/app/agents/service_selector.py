@@ -7,26 +7,16 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from app.constants import MARGIN, MIN_SCORE, SERVICE_KEYWORD_SIGNALS
 from app.schemas.intent import IntentResult
 
 Service = Literal["gmail", "calendar", "unknown"]
 
 _EMAIL_ADDRESS = re.compile(r"[\w.%+'-]+@[\w-]+(?:\.[\w-]+)+")
 _SIGNALS: dict[str, list[tuple[re.Pattern[str], float]]] = {
-    "gmail": [
-        (re.compile(r"\b(e-?mails?|gmail|inbox|mails?)\b"), 3.0),
-        (re.compile(r"\b(repl(y|ies)|respond|draft|forward|unread|attachments?|subject|sender)\b"), 2.0),
-        (re.compile(r"\b(send|write|tell|message|notify)\b"), 1.0),
-        (re.compile(r"\bsummar(ise|ize|y)\b"), 0.5),
-    ],
-    "calendar": [
-        (re.compile(r"\b(calendar|meetings?|events?|appointments?|schedul\w*|reschedul\w*)\b"), 3.0),
-        (re.compile(r"\b(availab\w*|free|busy|invite|book|postpone|call|standup|sync)\b"), 2.0),
-        (re.compile(r"\b(move|cancel|agenda|slot)\b"), 1.0),
-    ],
+    service: [(re.compile(pattern), weight) for pattern, weight in signals]
+    for service, signals in SERVICE_KEYWORD_SIGNALS.items()
 }
-MIN_SCORE = 1.0
-MARGIN = 1.0
 
 
 @dataclass(frozen=True)

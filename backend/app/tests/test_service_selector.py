@@ -24,6 +24,24 @@ def test_meeting_invite_with_email_address_stays_calendar():
     assert sel.select("Schedule a meeting with rahul@example.com tomorrow at 3").service == "calendar"
 
 
+@pytest.mark.parametrize("message,gmail,calendar", [
+    ("Send email, email subject: summarize for professor@example.com", 8.5, 0.0),
+    ("Reschedule a meeting with rahul@example.com into a free slot", 0.0, 6.0),
+])
+def test_keyword_and_address_scores(message, gmail, calendar):
+    assert sel.score(message) == {"gmail": gmail, "calendar": calendar}
+
+
+@pytest.mark.parametrize("message,service", [
+    ("Notify", "gmail"),
+    ("Summarize", "unknown"),
+    ("Book through email", "gmail"),
+    ("Summarize email and move the call", "unknown"),
+])
+def test_minimum_score_and_margin_boundaries(message, service):
+    assert sel.select(message).service == service
+
+
 def test_fragment_without_signals_falls_back_to_pending_request():
     s = sel.select("Tomorrow at 3 PM", pending_service="calendar")
     assert s.service == "calendar" and s.source == "pending_context"
