@@ -1,0 +1,74 @@
+@startuml
+!pragma layout smetana
+skinparam componentStyle uml2
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam ArrowFontSize 12
+skinparam ArrowColor #475569
+skinparam component {
+  BackgroundColor #EFF6FF
+  BorderColor #355070
+  FontColor #172554
+}
+skinparam package {
+  BackgroundColor #F8FAFC
+  BorderColor #94A3B8
+  FontColor #1E293B
+}
+skinparam database {
+  BackgroundColor #F1F5F9
+  BorderColor #64748B
+}
+
+actor User
+component "React Frontend" as Frontend
+
+package "Application Backend" {
+  component "FastAPI API Layer" as API
+  component Graph [
+    LangGraph Workflow
+    ----
+    **Understand and prepare**
+    load_context · understand_request
+    prepare_request
+    **Operate or propose**
+    run_operation · mcp_tools
+    request_approval
+    **Respond and save**
+    generate_response · persist_turn
+  ]
+  component "Specialized Agents" as Agents
+  component "LLM Client" as LLM
+  component "Approval & Execution" as Approval
+  component "MCP Gateway" as Gateway
+  component "Persistence & Run History\nSQLAlchemy" as Store
+}
+
+package "Local MCP Tool Servers" as Tools {
+  component "Gmail MCP Server" as Gmail
+  component "Calendar MCP Server" as Calendar
+}
+component "Google OAuth" as OAuth <<Hosted>>
+component "OpenRouter / Gemini" as Providers <<Hosted>>
+component "Gmail API" as GmailAPI <<Hosted>>
+component "Google Calendar API" as CalendarAPI <<Hosted>>
+database "PostgreSQL" as DB
+
+User --> Frontend : Chat and approvals
+Frontend ..> API : HTTP and streamed progress
+API ..> Graph : Chat turn
+API ..> Approval : Decision
+API .right.> OAuth : Sign-in
+Graph ..> Agents : Interpret and plan
+Agents ..> LLM : Language tasks
+LLM ..> Providers : Model requests
+Graph ..> Approval : Save proposal
+Graph ..> Gateway : Read tools
+Approval ..> Store : Action outcome
+Approval ..> Gateway : Approved writes
+Gateway ..> Tools : MCP
+Gmail ..> GmailAPI : HTTPS
+Calendar ..> CalendarAPI : HTTPS
+Store ..> DB : Accounts, chat,\napprovals and runs
+@enduml
