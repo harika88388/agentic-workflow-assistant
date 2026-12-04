@@ -17,7 +17,8 @@ from sqlalchemy.orm import Session
 from app.agents.dates import extract_time, resolve_date
 from app.core.validation import is_valid_email
 from app.database.models import Conversation, Message, SessionContext
-from app.schemas.intent import CALENDAR_INTENTS, INTENT_TO_SERVICE, Entities, IntentResult
+from app.constants import CALENDAR_INTENTS, INTENT_TO_SERVICE
+from app.schemas.intent import Entities, IntentResult
 
 HISTORY_LIMIT = 10
 HISTORY_MESSAGE_CHARS = 400

@@ -1,8 +1,8 @@
 """LangGraph orchestration of one conversation turn.
 
-    load_context -> select_service -> recognize_intent -> enhance_context -> validate_parameters
-        -> (clarification | gmail_agent | calendar_agent)
-    gmail_agent / calendar_agent <-> mcp_tools        (loop until the agent has what it needs)
+    load_context -> understand_request -> prepare_request
+        -> (clarification | run_operation)
+    run_operation <-> mcp_tools                       (loop until the agent has what it needs)
         -> request_approval (consequential actions) | result | clarification | error
     -> generate_response -> persist_turn
 
@@ -23,7 +23,8 @@ from app.agents.service_selector import ServiceSelection
 from app.core.logging_context import current_context, current_correlation_id
 from app.database.models import Message
 from app.mcp.errors import MCPToolError
-from app.schemas.intent import QUESTIONS, IntentResult
+from app.constants import DEFAULT_QUESTION, QUESTIONS, SERVICE_QUESTIONS
+from app.schemas.intent import IntentResult
 from app.services import workflow_service
 from app.services.llm.base import LLMConfigError, LLMProviderError, LLMResponseError
 from app.services.llm.router import LLMRole
@@ -31,12 +32,6 @@ from app.workflows.state import WorkflowDeps, WorkflowState
 
 log = logging.getLogger(__name__)
 MAX_AGENT_ITERATIONS = 8
-SERVICE_QUESTIONS = {
-    "gmail": "What would you like me to do in Gmail? I can send, search, read, reply to, summarize or draft emails.",
-    "calendar": "What would you like me to do in your calendar? I can list, create, reschedule or cancel events, "
-                "or check your availability.",
-}
-DEFAULT_QUESTION = "I can help with Gmail and Google Calendar. What would you like to do?"
 
 
 def classify_error(exc: Exception) -> tuple[str, str]:
@@ -55,12 +50,9 @@ def classify_error(exc: Exception) -> tuple[str, str]:
 
 NODE_LABELS = {
     "load_context": "Loading conversation context",
-    "select_service": "Choosing Gmail or Calendar",
-    "recognize_intent": "Understanding your request",
-    "enhance_context": "Resolving references and dates",
-    "validate_parameters": "Checking required details",
-    "gmail_agent": "Gmail agent working",
-    "calendar_agent": "Calendar agent working",
+    "understand_request": "Understanding your request",
+    "prepare_request": "Resolving context and checking required details",
+    "run_operation": "Running Gmail or Calendar operation",
     "mcp_tools": "Calling Google tools",
     "request_approval": "Preparing approval request",
     "generate_response": "Writing the response",
@@ -122,52 +114,40 @@ def load_context(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
             "detail": f"{len(d.ctx.history)} earlier messages; pending={pending or 'none'}"}
 
 
-@node("select_service")
-def select_service(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
+@node("understand_request")
+def understand_request(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
     assert d.ctx is not None
     sel = d.selector.select(state["message"], pending_service=(d.ctx.pending or {}).get("service"))
     log.info("service selected request_id=%s service=%s source=%s",
              current_correlation_id(), sel.service, sel.source)
-    return {"selection": sel.to_dict(), "detail": f"{sel.service} via {sel.source}"}
-
-
-@node("recognize_intent")
-def recognize_intent(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
-    assert d.ctx is not None
-    hint = state["selection"]["service"]
     ir = d.intent_agent.recognize(state["message"], reference_date=d.now.date(), timezone=d.tz.key,
                                   conversation_context=d.context_agent.render_for_intent(d.ctx),
-                                  service_hint=hint if hint != "unknown" else None)
+                                  service_hint=sel.service if sel.service != "unknown" else None)
     if d.intent_agent.last_used_llm:
         d.llm_calls.append(d.llm.call_record(LLMRole.INTENT))
     log.info("intent detected request_id=%s service=%s intent=%s follow_up=%s",
              current_correlation_id(), ir.service, ir.intent, ir.is_follow_up)
-    return {"intent": ir.model_dump(), "detail": f"{ir.intent} (follow_up={ir.is_follow_up})"}
+    return {"selection": sel.to_dict(), "intent": ir.model_dump(),
+            "detail": f"{sel.service} -> {ir.intent} (follow_up={ir.is_follow_up})"}
 
 
-@node("enhance_context")
-def enhance_context(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
+@node("prepare_request")
+def prepare_request(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
     assert d.ctx is not None
     ir = IntentResult.model_validate(state["intent"])
     req = d.context_agent.enhance(ir, state["message"], d.ctx)
     effective = ir.model_copy(update={"intent": req.intent, "service": req.service})
     final = d.selector.reconcile(ServiceSelection(**state["selection"]), effective,
                                  continued_service=(d.ctx.pending or {}).get("service") if req.continued_pending else None)
-    return {"request": req.to_dict(), "service": final.service, "selection": final.to_dict(),
-            "detail": "; ".join(req.notes) or "no context needed"}
-
-
-@node("validate_parameters")
-def validate_parameters(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
-    req = dict(state["request"])
+    req = req.to_dict()
+    base = {"request": req, "service": final.service, "selection": final.to_dict()}
     if req.get("abandon"):
-        return {"outcome": AgentOutcome("result", message="Okay, I've dropped that request.").to_dict(),
+        return {**base, "outcome": AgentOutcome("result", message="Okay, I've dropped that request.").to_dict(),
                 "missing": [], "detail": "pending request abandoned", "request": req | {"clear_pending": True}}
     if req["intent"] == "unknown":
-        ir = IntentResult.model_validate(state["intent"])
-        question = SERVICE_QUESTIONS.get(state.get("service", "unknown")) if ir.clarification_question in (None, DEFAULT_QUESTION) \
+        question = SERVICE_QUESTIONS.get(final.service) if ir.clarification_question in (None, DEFAULT_QUESTION) \
             else ir.clarification_question
-        return {"outcome": AgentOutcome("clarify", message=question or DEFAULT_QUESTION).to_dict(),
+        return {**base, "outcome": AgentOutcome("clarify", message=question or DEFAULT_QUESTION).to_dict(),
                 "missing": [], "detail": "intent unknown"}
 
     checked = IntentResult(service=req["service"], intent=req["intent"], entities=req["entities"]).enforce_requirements()
@@ -183,9 +163,9 @@ def validate_parameters(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]
         question = req["llm_question"]
         missing = ["clarification"]
     else:
-        return {"request": req, "missing": [], "detail": "all required parameters present"}
+        return {**base, "missing": [], "detail": "; ".join(req.get("notes", [])) or "request is ready"}
     outcome = AgentOutcome("clarify", message=question, pending={"entities": entities, "awaiting": missing})
-    return {"request": req, "missing": missing, "outcome": outcome.to_dict(), "detail": f"missing {missing}"}
+    return {**base, "missing": missing, "outcome": outcome.to_dict(), "detail": f"missing {missing}"}
 
 
 def _run_agent(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
@@ -211,8 +191,7 @@ def _run_agent(state: WorkflowState, d: WorkflowDeps) -> dict[str, Any]:
     return update
 
 
-gmail_agent = node("gmail_agent")(_run_agent)
-calendar_agent = node("calendar_agent")(_run_agent)
+run_operation = node("run_operation")(_run_agent)
 
 
 @node("mcp_tools")
@@ -306,13 +285,13 @@ def _unless_error(next_node: str) -> Callable[[WorkflowState], str]:
     return lambda s: "generate_response" if s.get("error") else next_node
 
 
-def route_after_validation(s: WorkflowState) -> str:
+def route_after_prepare(s: WorkflowState) -> str:
     if s.get("error") or s.get("outcome"):
         return "generate_response"  # error, clarification or abandoned request
-    return {"gmail": "gmail_agent", "calendar": "calendar_agent"}.get(s.get("service", ""), "generate_response")
+    return "run_operation" if s.get("service") in ("gmail", "calendar") else "generate_response"
 
 
-def route_after_agent(s: WorkflowState) -> str:
+def route_after_operation(s: WorkflowState) -> str:
     if s.get("error"):
         return "generate_response"
     kind = s["outcome"]["kind"]
@@ -322,27 +301,24 @@ def route_after_agent(s: WorkflowState) -> str:
 def route_after_tools(s: WorkflowState) -> str:
     if s.get("error"):
         return "generate_response"
-    return "gmail_agent" if s["service"] == "gmail" else "calendar_agent"
+    return "run_operation"
 
 
 def build_graph():
     g = StateGraph(WorkflowState)
-    for name, fn in [("load_context", load_context), ("select_service", select_service),
-                     ("recognize_intent", recognize_intent), ("enhance_context", enhance_context),
-                     ("validate_parameters", validate_parameters), ("gmail_agent", gmail_agent),
-                     ("calendar_agent", calendar_agent), ("mcp_tools", mcp_tools),
+    for name, fn in [("load_context", load_context), ("understand_request", understand_request),
+                     ("prepare_request", prepare_request), ("run_operation", run_operation), ("mcp_tools", mcp_tools),
                      ("request_approval", request_approval), ("generate_response", generate_response),
                      ("persist_turn", persist_turn)]:
         g.add_node(name, fn)
     g.add_edge(START, "load_context")
-    chain = ["load_context", "select_service", "recognize_intent", "enhance_context", "validate_parameters"]
+    chain = ["load_context", "understand_request", "prepare_request"]
     for a, b in zip(chain, chain[1:]):
         g.add_conditional_edges(a, _unless_error(b), [b, "generate_response"])
-    g.add_conditional_edges("validate_parameters", route_after_validation,
-                            ["gmail_agent", "calendar_agent", "generate_response"])
-    for agent in ("gmail_agent", "calendar_agent"):
-        g.add_conditional_edges(agent, route_after_agent, ["mcp_tools", "request_approval", "generate_response"])
-    g.add_conditional_edges("mcp_tools", route_after_tools, ["gmail_agent", "calendar_agent", "generate_response"])
+    g.add_conditional_edges("prepare_request", route_after_prepare, ["run_operation", "generate_response"])
+    g.add_conditional_edges("run_operation", route_after_operation,
+                            ["mcp_tools", "request_approval", "generate_response"])
+    g.add_conditional_edges("mcp_tools", route_after_tools, ["run_operation", "generate_response"])
     g.add_edge("request_approval", "generate_response")
     g.add_edge("generate_response", "persist_turn")
     g.add_edge("persist_turn", END)

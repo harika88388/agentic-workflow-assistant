@@ -29,7 +29,7 @@ def test_each_request_is_recorded_with_intent_agent_tools_models_and_request_id(
     assert summary["approval_status"] is None and summary["duration_ms"] >= 0 and summary["completed_at"]
 
     detail = client.get(f"/api/executions/{summary['id']}", headers=env.h).json()
-    assert [s["node"] for s in detail["steps"]][:3] == ["load_context", "select_service", "recognize_intent"]
+    assert [s["node"] for s in detail["steps"]][:3] == ["load_context", "understand_request", "prepare_request"]
     assert all(isinstance(s["ms"], int) for s in detail["steps"])
     assert [(t["server"], t["tool"], t["ok"], t["phase"]) for t in detail["tools"]] == [
         ("gmail", "search_emails", True, "workflow"), ("gmail", "read_email", True, "workflow")]

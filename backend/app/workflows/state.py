@@ -2,7 +2,7 @@
 import operator
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, Literal, TypedDict
 from zoneinfo import ZoneInfo
@@ -55,5 +55,4 @@ class WorkflowDeps:
     llm_calls: list[dict[str, Any]]
     ctx: ConversationContext | None = None
     user_message_id: uuid.UUID | None = None
-    extra: dict[str, Any] = field(default_factory=dict)
     progress: Callable[[dict[str, Any]], None] = lambda event: None  # live progress for the streaming UI

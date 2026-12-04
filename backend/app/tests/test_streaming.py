@@ -24,8 +24,7 @@ def test_stream_reports_progress_tools_and_final_answer(env, client):  # noqa: F
     assert events[0]["type"] == "started" and events[0]["request_id"] == "stream-test-01"
     assert events[0]["execution_id"] and r.headers["x-request-id"] == "stream-test-01"
     nodes = [e["node"] for e in events if e["type"] == "progress" and e["status"] == "ok"]
-    assert nodes[:5] == ["load_context", "select_service", "recognize_intent", "enhance_context",
-                         "validate_parameters"] and nodes[-1] == "persist_turn"
+    assert nodes[:3] == ["load_context", "understand_request", "prepare_request"] and nodes[-1] == "persist_turn"
     running = [e for e in events if e["type"] == "progress" and e["status"] == "running"]
     assert running[0]["label"] == "Loading conversation context"
     tools = [(e["tool"], e["status"]) for e in events if e["type"] == "tool"]

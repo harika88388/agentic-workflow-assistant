@@ -127,7 +127,7 @@ def run_turn(db: Session, user: User, conversation_id: uuid.UUID, content: str, 
         workflow = db.get(WorkflowExecution, uuid.UUID(state["workflow"]["id"])) if state.get("workflow") else None
         intent = (state.get("request") or {}).get("intent")
         agent = type(deps.agents[intent]).__name__ if intent in deps.agents and any(
-            t["node"] in ("gmail_agent", "calendar_agent") for t in state.get("trace", [])) else None
+            t["node"] == "run_operation" for t in state.get("trace", [])) else None
         execution_history.finish(db, run, state=state, agent=agent, mcp_calls=gateway.calls,
                                  llm_metrics=list(llm_metrics), duration_ms=_elapsed(started))
         log.info("workflow execution finished request_id=%s status=%s workflow_id=%s duration_ms=%d",

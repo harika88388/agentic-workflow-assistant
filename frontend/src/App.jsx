@@ -185,6 +185,8 @@ export function applyProgressEvent(steps, event) {
 }
 
 const NODE_NAMES = {
+  understand_request: "Understand request", prepare_request: "Prepare request",
+  run_operation: "Run operation",
   load_context: "Load context", select_service: "Select service", recognize_intent: "Recognize intent",
   enhance_context: "Resolve context", validate_parameters: "Validate request", gmail_agent: "Gmail agent",
   calendar_agent: "Calendar agent", mcp_tools: "MCP tools", request_approval: "Request approval",

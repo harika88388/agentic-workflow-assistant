@@ -72,8 +72,8 @@ def test_move_meeting_with_rahul_across_three_turns_then_approve(env, db_session
     assert t1["status"] == "needs_clarification" and "I found 2 meetings with Rahul" in t1["assistant_message"]["content"]
     meta = t1["assistant_message"]["meta"]
     assert meta["selection"]["service"] == "calendar" and meta["mcp_calls"][0]["tool"] == "list_events"
-    assert nodes(t1) == ["load_context", "select_service", "recognize_intent", "enhance_context", "validate_parameters",
-                         "calendar_agent", "mcp_tools", "calendar_agent", "generate_response"]
+    assert nodes(t1) == ["load_context", "understand_request", "prepare_request",
+                         "run_operation", "mcp_tools", "run_operation", "generate_response"]
 
     t2 = env.say("The project review.")
     assert t2["status"] == "needs_clarification"
@@ -209,7 +209,7 @@ def test_rejected_action_never_executes(env):
 def test_unknown_request_asks_for_clarification_without_touching_google(env):
     env.llm.intents = ['{"intent":"unknown","clarification_question":"I can help with Gmail and Google Calendar. What would you like to do?"}']
     t = env.say("What's the weather?")
-    assert t["status"] == "needs_clarification" and "gmail_agent" not in nodes(t) and "calendar_agent" not in nodes(t)
+    assert t["status"] == "needs_clarification" and "run_operation" not in nodes(t)
     assert t["assistant_message"]["meta"]["mcp_calls"] == []
 
 
@@ -218,7 +218,7 @@ def test_missing_parameters_stop_before_specialized_agents(env):
                        '{"intent":"unknown","entities":{"date":"tomorrow"}}']
     t1 = env.say("Schedule a meeting with Rahul Sharma.")
     assert t1["status"] == "needs_clarification" and t1["assistant_message"]["content"] == "Which date? What time?"
-    assert nodes(t1)[-1] == "generate_response" and "calendar_agent" not in nodes(t1)
+    assert nodes(t1)[-1] == "generate_response" and "run_operation" not in nodes(t1)
     t2 = env.say("Tomorrow.")
     assert t2["assistant_message"]["content"] == "What time?"
     assert t2["assistant_message"]["meta"]["entities"] == {"person": "Rahul Sharma", "date": "2026-11-25"}
@@ -231,7 +231,7 @@ def test_llm_not_configured_is_reported_and_pending_request_survives(env, db_ses
     t = env.say("say hello")
     assert t["status"] == "failed" and "isn't configured" in t["assistant_message"]["content"]
     failed_step = t["assistant_message"]["meta"]["trace"][-2]
-    assert {k: v for k, v in failed_step.items() if k != "ms"} == {"node": "recognize_intent", "status": "error",
+    assert {k: v for k, v in failed_step.items() if k != "ms"} == {"node": "understand_request", "status": "error",
                                                                    "detail": "llm_not_configured"}
     assert isinstance(failed_step["ms"], int)
     sc = db_session.query(SessionContext).one()

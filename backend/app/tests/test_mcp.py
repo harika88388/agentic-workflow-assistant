@@ -11,12 +11,12 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
 from app.database.base import Base
-from app.database.models import User
+from app.database.models import Conversation, User
 from app.mcp.calendar_server import build_calendar_server
 from app.mcp.client import MCPGateway, gateway_for_user, inprocess_factories, stdio_factories
 from app.mcp.errors import MCPToolError
-from app.mcp.executors import MCPCalendarExecutor, MCPGmailExecutor
 from app.mcp.gmail_server import build_gmail_server
+from app.services import workflow_service
 from app.services.token_service import TokenUnavailableError
 from app.tests.fakes import FakeCal, FakeGmailClient, calendar_service, gateway_factory, gmail_service
 
@@ -114,14 +114,24 @@ def test_disconnected_google_account_is_a_reconnect_error():
     assert e.value.code == "google_reconnect_required"
 
 
-def test_executors_run_approved_actions_through_mcp():
+def test_approved_workflows_call_mcp_tools_directly(make_user, db_session):
+    user, _ = make_user()
+    conversation = Conversation(user_id=user.id, title="Actions")
+    db_session.add(conversation)
+    db_session.commit()
     client = FakeGmailClient()
-    with _gateway(gmail=gmail_service(client)) as gw:
-        sent = MCPGmailExecutor(gw).send_email(["a@example.com"], "Hi", "Hello")
-        assert sent["verified"] and len(client.sent) == 1
-        created = MCPCalendarExecutor(gw).create_event(
-            title="Sync", start=__import__("datetime").datetime(2026, 11, 25, 9, 0), idempotency_key="k")
-        assert created["verified"]
+    execution = workflow_service.propose(
+        db_session, user, conversation_id=conversation.id, service="gmail", intent="send_email",
+        request={"to": ["a@example.com"], "subject": "Hi", "body": "Hello"}, idempotency_key="send-1")
+    event = workflow_service.propose(
+        db_session, user, conversation_id=conversation.id, service="calendar", intent="create_event",
+        request={"title": "Sync", "start": "2026-11-25T09:00:00+05:30"}, idempotency_key="event-1")
+    cal = FakeCal()
+    with _gateway(gmail=gmail_service(client), cal=calendar_service(cal)) as gw:
+        sent = workflow_service.execute(db_session, user, execution.id, gateway=gw)
+        created = workflow_service.execute(db_session, user, event.id, gateway=gw)
+        assert sent.result["value"]["verified"] and len(client.sent) == 1
+        assert created.result["value"]["verified"]
         assert [c["tool"] for c in gw.calls] == ["send_email", "create_event"]
 
 

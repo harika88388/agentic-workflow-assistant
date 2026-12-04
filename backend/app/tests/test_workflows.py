@@ -38,10 +38,11 @@ def test_approved_gmail_workflow_persists_result(make_user, db_session):
         request={"to": ["a@example.com"], "subject": "Hi", "body": "Hello"}, idempotency_key="send-one",
     )
 
-    class FakeGmail:
-        def send_email(self, to, subject, body, cc=None, bcc=None):
+    class FakeGateway:
+        def call_tool(self, server, tool, arguments):
+            assert (server, tool, arguments["to"]) == ("gmail", "send_email", ["a@example.com"])
             return {"id": "sent-1", "verified": True}
 
-    completed = workflow_service.execute(db_session, user, execution.id, gmail=FakeGmail())
+    completed = workflow_service.execute(db_session, user, execution.id, gateway=FakeGateway())
     assert completed.status == "succeeded"
     assert completed.result == {"value": {"id": "sent-1", "verified": True}}

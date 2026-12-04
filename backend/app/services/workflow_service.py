@@ -7,13 +7,11 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.constants import CALENDAR_WRITE_INTENTS, GMAIL_WRITE_INTENTS
 from app.core.logging_context import current_correlation_id
 from app.database.models import Conversation, User, WorkflowExecution
-from app.integrations.calendar.service import CalendarService
-from app.integrations.gmail.service import GmailService
+from app.mcp.client import MCPGateway
 
-GMAIL_INTENTS = {"send_email", "create_draft", "reply_email"}
-CALENDAR_INTENTS = {"create_event", "reschedule_event", "cancel_event"}
 log = logging.getLogger(__name__)
 
 
@@ -28,9 +26,9 @@ def _owned_workflow(db: Session, user: User, execution_id: uuid.UUID) -> Workflo
 
 def propose(db: Session, user: User, *, conversation_id: uuid.UUID, service: str, intent: str,
             request: dict[str, Any], idempotency_key: str) -> WorkflowExecution:
-    if service == "gmail" and intent not in GMAIL_INTENTS:
+    if service == "gmail" and intent not in GMAIL_WRITE_INTENTS:
         raise ValueError("unsupported Gmail action")
-    if service == "calendar" and intent not in CALENDAR_INTENTS:
+    if service == "calendar" and intent not in CALENDAR_WRITE_INTENTS:
         raise ValueError("unsupported Calendar action")
     conversation = db.scalar(select(Conversation).where(
         Conversation.id == conversation_id, Conversation.user_id == user.id
@@ -68,15 +66,11 @@ def reject(db: Session, user: User, execution_id: uuid.UUID) -> WorkflowExecutio
     return execution
 
 
-def _result(value: Any) -> dict[str, Any]:
-    if hasattr(value, "__dataclass_fields__"):
-        from dataclasses import asdict
-        return asdict(value)
-    return {"value": value}
+def _iso(value: str | None) -> str | None:
+    return datetime.fromisoformat(value).isoformat() if value else None
 
 
-def execute(db: Session, user: User, execution_id: uuid.UUID, *, gmail: GmailService | None = None,
-            calendar: CalendarService | None = None) -> WorkflowExecution:
+def execute(db: Session, user: User, execution_id: uuid.UUID, *, gateway: MCPGateway) -> WorkflowExecution:
     started = time.perf_counter()
     execution = _owned_workflow(db, user, execution_id)
     if execution.status != "awaiting_approval":
@@ -88,32 +82,38 @@ def execute(db: Session, user: User, execution_id: uuid.UUID, *, gmail: GmailSer
     payload = execution.request or {}
     try:
         if execution.service == "gmail":
-            if gmail is None:
-                raise ValueError("Gmail service is required")
             if execution.intent == "send_email":
-                value = gmail.send_email(payload["to"], payload.get("subject", ""), payload["body"], payload.get("cc"), payload.get("bcc"))
+                value = gateway.call_tool("gmail", "send_email", {
+                    "to": payload["to"], "subject": payload.get("subject", ""), "body": payload["body"],
+                    "cc": payload.get("cc"), "bcc": payload.get("bcc"),
+                })
             elif execution.intent == "create_draft":
-                value = gmail.create_draft(payload["to"], payload.get("subject", ""), payload["body"], payload.get("thread_id"))
+                value = gateway.call_tool("gmail", "create_draft", {
+                    "to": payload["to"], "subject": payload.get("subject", ""), "body": payload["body"],
+                    "thread_id": payload.get("thread_id"),
+                })
             else:
-                value = gmail.reply_email(payload["body"], message_id=payload.get("message_id"), thread_id=payload.get("thread_id"))
+                value = gateway.call_tool("gmail", "reply_email", {
+                    "body": payload["body"], "message_id": payload.get("message_id"),
+                    "thread_id": payload.get("thread_id"),
+                })
         else:
-            if calendar is None:
-                raise ValueError("Calendar service is required")
             if execution.intent == "create_event":
-                value = calendar.create_event(
-                    title=payload["title"], start=datetime.fromisoformat(payload["start"]),
-                    end=datetime.fromisoformat(payload["end"]) if payload.get("end") else None,
-                    duration_minutes=payload.get("duration_minutes", 60), attendees=payload.get("attendees"),
-                    description=payload.get("description"), location=payload.get("location"),
-                    idempotency_key=str(execution.id),
-                )
+                value = gateway.call_tool("calendar", "create_event", {
+                    "title": payload["title"], "start": _iso(payload["start"]), "end": _iso(payload.get("end")),
+                    "duration_minutes": payload.get("duration_minutes", 60), "attendees": payload.get("attendees"),
+                    "description": payload.get("description"), "location": payload.get("location"),
+                    "idempotency_key": str(execution.id),
+                })
             elif execution.intent == "reschedule_event":
-                value = calendar.reschedule_event(payload["event_id"], datetime.fromisoformat(payload["new_start"]),
-                                                  datetime.fromisoformat(payload["new_end"]) if payload.get("new_end") else None)
+                value = gateway.call_tool("calendar", "update_event", {
+                    "event_id": payload["event_id"], "new_start": _iso(payload["new_start"]),
+                    "new_end": _iso(payload.get("new_end")),
+                })
             else:
-                value = calendar.cancel_event(payload["event_id"])
+                value = gateway.call_tool("calendar", "delete_event", {"event_id": payload["event_id"]})
         execution.status = "succeeded"
-        execution.result = _result(value)
+        execution.result = {"value": value}
         execution.error = None
     except Exception as exc:  # noqa: BLE001
         execution.status = "failed"

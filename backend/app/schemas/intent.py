@@ -3,11 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.constants import INTENT_TO_SERVICE, QUESTIONS, REQUIREMENTS, SERVICE_ALIASES
 from app.core.validation import is_valid_email, normalize_time
-
-GMAIL_INTENTS = ("send_email", "search_emails", "read_email", "reply_email", "summarize_emails", "create_draft")
-CALENDAR_INTENTS = ("create_event", "get_events", "reschedule_event", "cancel_event", "check_availability")
-INTENT_TO_SERVICE = {**{i: "gmail" for i in GMAIL_INTENTS}, **{i: "calendar" for i in CALENDAR_INTENTS}}
 
 Service = Literal["gmail", "calendar", "unknown"]
 Intent = Literal[
@@ -15,34 +12,6 @@ Intent = Literal[
     "create_event", "get_events", "reschedule_event", "cancel_event", "check_availability", "unknown",
 ]
 
-_SERVICE_ALIASES = {"email": "gmail", "mail": "gmail", "google_calendar": "calendar", "gcal": "calendar"}
-
-# intent -> [(missing-parameter label, entity keys any one of which satisfies it)]
-REQUIREMENTS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
-    "send_email": [("recipient_email", ("recipient_email",)), ("body", ("body",))],
-    "create_draft": [("recipient_email", ("recipient_email",)), ("body", ("body",))],
-    "reply_email": [("email_reference", ("message_id", "query", "person", "recipient_email")), ("body", ("body",))],
-    "search_emails": [("query", ("query", "person", "recipient_email"))],
-    "read_email": [("email_reference", ("message_id", "query", "person", "recipient_email"))],
-    "summarize_emails": [],
-    "create_event": [("title_or_person", ("title", "person", "attendees")), ("date", ("date",)), ("time", ("time",))],
-    "get_events": [],
-    "reschedule_event": [("event_reference", ("person", "title", "event_id")), ("new_date_or_time", ("date", "time"))],
-    "cancel_event": [("event_reference", ("person", "title", "event_id"))],
-    "check_availability": [("date", ("date",))],
-}
-
-QUESTIONS = {
-    "recipient_email": "What is the recipient's full email address?",
-    "body": "What should the message say?",
-    "query": "What should I search for?",
-    "email_reference": "Which email do you mean? Tell me the sender, subject or some keywords.",
-    "title_or_person": "Who is the meeting with, or what is it called?",
-    "date": "Which date?",
-    "time": "What time?",
-    "event_reference": "Which event do you mean? Give me the person, title or date.",
-    "new_date_or_time": "When should it be moved to?",
-}
 
 
 class Entities(BaseModel):
@@ -125,7 +94,7 @@ class IntentResult(BaseModel):
         intent = str(d.get("intent") or "unknown").strip().lower()
         d["intent"] = intent if intent in INTENT_TO_SERVICE else "unknown"
         service = str(d.get("service") or "unknown").strip().lower()
-        d["service"] = _SERVICE_ALIASES.get(service, service)
+        d["service"] = SERVICE_ALIASES.get(service, service)
         d["entities"] = d.get("entities") or {}
         if d["intent"] in INTENT_TO_SERVICE:  # the intent is more specific than the service: derive it
             d["service"] = INTENT_TO_SERVICE[d["intent"]]

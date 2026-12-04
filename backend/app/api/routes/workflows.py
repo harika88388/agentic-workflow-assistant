@@ -10,7 +10,6 @@ from app.api.deps import get_current_user, get_mcp_gateway_factory
 from app.core.logging_context import bind
 from app.database.models import User, WorkflowExecution
 from app.database.session import get_db
-from app.mcp.executors import MCPCalendarExecutor, MCPGmailExecutor
 from app.schemas.workflow import WorkflowCreate, WorkflowDecision, WorkflowOut
 from app.services import auth_service, execution_history, workflow_service
 from app.workflows import chat_service
@@ -66,8 +65,7 @@ def decide_workflow(execution_id: uuid.UUID, body: WorkflowDecision = WorkflowDe
                 _require_connected(db, user, existing)
                 with gateway_factory(db, user) as gateway:
                     try:
-                        execution = workflow_service.execute(db, user, execution_id, gmail=MCPGmailExecutor(gateway),
-                                                             calendar=MCPCalendarExecutor(gateway))
+                        execution = workflow_service.execute(db, user, execution_id, gateway=gateway)
                     finally:
                         calls = list(gateway.calls)
             chat_service.record_decision(db, execution)
